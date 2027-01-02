@@ -19,7 +19,17 @@ data class BranchMessageNode<ID>(
     val parentId: ID?,
     val versionOf: ID?,
     val createdAt: Long,
-    val isLiveTurnOrUser: Boolean,
+    /**
+     * Legacy compatibility flag previously conflating active streaming turns with any user message.
+     * Prefer [isLiveStreamingTurn] so historical user messages on newer branches never override an
+     * explicit branch selection.
+     */
+    val isLiveTurnOrUser: Boolean = false,
+    /**
+     * True strictly when this node belongs to an actively streaming or sending live turn.
+     * Only an active live turn on another branch may override an explicit `selected` branch.
+     */
+    val isLiveStreamingTurn: Boolean = false,
 )
 
 /**
@@ -29,7 +39,13 @@ data class BranchMessageNode<ID>(
 object ActiveBranchEngine {
     fun <ID> visibleIds(nodes: List<BranchMessageNode<ID>>, selected: ID?): List<ID> {
         if (nodes.isEmpty()) return emptyList()
-        if (nodes.none { it.versionOf != null }) return nodes.map { it.id }
+        val hasFork = run {
+            val seenParents = hashSetOf<ID>()
+            nodes.any { node ->
+                node.versionOf != null || (node.parentId != null && !seenParents.add(node.parentId))
+            }
+        }
+        if (!hasFork && selected == null) return nodes.map { it.id }
         val byId = nodes.associateBy { it.id }
         val effectiveSelected = selected?.takeIf { it in byId }
         if (effectiveSelected == null) {
@@ -49,7 +65,7 @@ object ActiveBranchEngine {
         val selectedNode = byId[effectiveSelected]!!
         if (newest.id !in descendants &&
             newest.createdAt >= selectedNode.createdAt &&
-            newest.isLiveTurnOrUser
+            newest.isLiveStreamingTurn
         ) {
             return resolveIds(nodes, newest.id)
         }
@@ -84,7 +100,13 @@ object ActiveBranchEngine {
 
         val originalRoot = versionRoot(chain.first(), byId)
         val earlier = allNodes.takeWhile { it.id != originalRoot }
-        return deduplicateSiblings(earlier).map { it.id } + chain.map { it.id }
+        val liveEarlier = liveEarlierPrefix(
+            earlier = earlier,
+            byId = byId,
+            excludedIds = visited,
+            excludedVersionRoot = originalRoot,
+        )
+        return liveEarlier.map { it.id } + chain.map { it.id }
     }
 
     private fun <ID> versionRoot(node: BranchMessageNode<ID>, byId: Map<ID, BranchMessageNode<ID>>): ID {
@@ -96,14 +118,51 @@ object ActiveBranchEngine {
         return node.id
     }
 
-    private fun <ID> deduplicateSiblings(nodes: List<BranchMessageNode<ID>>): List<BranchMessageNode<ID>> {
-        if (nodes.size < 2) return nodes
-        val byId = nodes.associateBy { it.id }
-        val latestForRoot = linkedMapOf<ID, ID>()
-        for (n in nodes) {
-            latestForRoot[versionRoot(n, byId)] = n.id
+    private fun <ID> liveEarlierPrefix(
+        earlier: List<BranchMessageNode<ID>>,
+        byId: Map<ID, BranchMessageNode<ID>>,
+        excludedIds: Set<ID>,
+        excludedVersionRoot: ID,
+    ): List<BranchMessageNode<ID>> {
+        if (earlier.isEmpty()) return emptyList()
+        val earlierById = earlier.associateBy { it.id }
+        val latestForVersionRoot = hashMapOf<ID, ID>()
+        val latestForParent = hashMapOf<ID, ID>()
+        for (node in earlier) {
+            if (node.id in excludedIds) continue
+            val vRoot = versionRoot(node, byId)
+            if (vRoot == excludedVersionRoot) continue
+            latestForVersionRoot[vRoot] = node.id
+            val pid = node.parentId
+            if (pid != null) {
+                latestForParent[pid] = node.id
+            }
         }
-        return nodes.filter { latestForRoot[versionRoot(it, byId)] == it.id }
+
+        val liveMemo = hashMapOf<ID, Boolean>()
+        val visiting = hashSetOf<ID>()
+        fun isLive(node: BranchMessageNode<ID>): Boolean {
+            liveMemo[node.id]?.let { return it }
+            if (!visiting.add(node.id)) return false
+            val result = run {
+                if (node.id in excludedIds) return@run false
+                val vRoot = versionRoot(node, byId)
+                if (vRoot == excludedVersionRoot) return@run false
+                if (latestForVersionRoot[vRoot] != node.id) return@run false
+                val pid = node.parentId
+                if (pid != null) {
+                    if (latestForParent[pid] != node.id) return@run false
+                    val parent = earlierById[pid] ?: return@run false
+                    if (!isLive(parent)) return@run false
+                }
+                true
+            }
+            visiting.remove(node.id)
+            liveMemo[node.id] = result
+            return result
+        }
+
+        return earlier.filter { isLive(it) }
     }
 }
 
@@ -136,6 +195,7 @@ interface ConversationStore {
 /** Normalizes LLM-generated conversation titles (strips quotes, prefixes, newlines, and excess length). */
 object TitleSanitizer {
     fun clean(raw: String, maxChars: Int = 64): String {
+        if (maxChars <= 0) return ""
         val singleLine = raw.lineSequence()
             .map { it.trim() }
             .firstOrNull { it.isNotEmpty() }
@@ -146,6 +206,10 @@ object TitleSanitizer {
             .trim()
             .trim('"', '\'', '`', '*', '#')
             .trim()
-        return if (unquoted.length <= maxChars) unquoted else unquoted.take(maxChars - 1).trimEnd() + "…"
+        return when {
+            unquoted.length <= maxChars -> unquoted
+            maxChars == 1 -> "…"
+            else -> unquoted.take(maxChars - 1).trimEnd() + "…"
+        }
     }
 }

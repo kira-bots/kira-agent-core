@@ -155,12 +155,38 @@ object ExecutionPlacementResolver {
         }
 
         val overrideDaemonId = cleanOverride
-            .takeIf { it.startsWith(ExecutionSyncSettings.CHAT_OVERRIDE_DAEMON_PREFIX) }
-            ?.removePrefix(ExecutionSyncSettings.CHAT_OVERRIDE_DAEMON_PREFIX)
+            .takeIf { it.startsWith(ExecutionSyncSettings.CHAT_OVERRIDE_DAEMON_PREFIX, ignoreCase = true) }
+            ?.substring(ExecutionSyncSettings.CHAT_OVERRIDE_DAEMON_PREFIX.length)
             ?.trim()
             ?.takeIf { it.isNotEmpty() }
 
-        val effectiveMode = if (overrideDaemonId != null) TurnExecutionMode.AUTO_DAEMON else settings.mode
+        if (overrideDaemonId != null) {
+            val pinned = daemons.firstOrNull { it.id == overrideDaemonId }
+            if (pinned == null || !pinned.enabled || !pinned.online || !pinned.supportsTurnOffload) {
+                val label = pinned?.label ?: overrideDaemonId
+                val reason = when {
+                    pinned == null -> "Pinned daemon ($overrideDaemonId) is no longer available."
+                    !pinned.enabled -> "${pinned.label} is currently disabled."
+                    !pinned.online -> "${pinned.label} is currently offline."
+                    else -> "${pinned.label} needs a daemon update to run offloaded turns."
+                }
+                return if (settings.offlineFallback == OfflineFallbackPolicy.WAIT_OR_ASK) {
+                    TurnPlacementDecision.WaitOrAsk(pinned?.id ?: overrideDaemonId, label, reason)
+                } else {
+                    TurnPlacementDecision.OnDevice
+                }
+            }
+            return TurnPlacementDecision.Daemon(
+                daemonId = pinned.id,
+                daemonLabel = pinned.label,
+                ephemeral = settings.chatSyncPolicy == ChatSyncPolicy.EPHEMERAL_OFFLOAD,
+                notifyPolicy = settings.notifyPolicy,
+                notifyThresholdSeconds = settings.notifyThresholdSeconds.coerceIn(5, 300),
+                fallbackToPhoneOnError = settings.offlineFallback == OfflineFallbackPolicy.AUTO_PHONE,
+            )
+        }
+
+        val effectiveMode = settings.mode
         if (effectiveMode == TurnExecutionMode.ON_DEVICE_ONLY) {
             return TurnPlacementDecision.OnDevice
         }
@@ -172,15 +198,22 @@ object ExecutionPlacementResolver {
         }
 
         if (enabledDaemons.isEmpty()) {
+            if (daemons.isNotEmpty() && settings.offlineFallback == OfflineFallbackPolicy.WAIT_OR_ASK) {
+                val disabledTarget = settings.primaryDaemonId?.let { id -> daemons.firstOrNull { it.id == id } }
+                    ?: daemons.first()
+                return TurnPlacementDecision.WaitOrAsk(
+                    daemonId = disabledTarget.id,
+                    daemonLabel = disabledTarget.label,
+                    reason = "${disabledTarget.label} is currently disabled.",
+                )
+            }
             return TurnPlacementDecision.OnDevice
         }
 
-        val preferredId = overrideDaemonId ?: settings.primaryDaemonId
-        val target = preferredId?.let { id -> enabledDaemons.firstOrNull { it.id == id } }
+        val target = settings.primaryDaemonId?.let { id -> enabledDaemons.firstOrNull { it.id == id } }
             ?: enabledDaemons.firstOrNull { it.online && it.supportsTurnOffload }
             ?: enabledDaemons.firstOrNull { it.online }
-            ?: enabledDaemons.firstOrNull()
-            ?: return TurnPlacementDecision.OnDevice
+            ?: enabledDaemons.first()
 
         if (!target.online || !target.supportsTurnOffload) {
             val reason = if (!target.online) {

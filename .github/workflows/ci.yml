@@ -21,8 +21,6 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  GITHUB_ACTOR: ${{ github.actor }}
-  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
   GRADLE_OPTS: -Dorg.gradle.daemon=false
 
 jobs:
@@ -42,6 +40,9 @@ jobs:
         with:
           cache-read-only: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main') }}
       - name: Compile Android, Desktop, and iOS klibs + run unit tests
+        env:
+          GITHUB_ACTOR: ${{ github.actor }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: ./gradlew compileAndroidMain desktopTest compileKotlinIosArm64 compileKotlinIosSimulatorArm64 --continue
 
   secret-scan:

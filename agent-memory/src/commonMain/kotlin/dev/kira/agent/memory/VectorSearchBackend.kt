@@ -23,39 +23,66 @@ data class QuantizedVector(
  */
 object Int8Quantizer {
     fun quantize(vector: FloatArray): QuantizedVector {
-        var maxAbs = 0f
+        var maxAbs = 0.0
         for (v in vector) {
-            val a = abs(v)
+            if (!v.isFinite()) continue
+            val a = abs(v.toDouble())
             if (a > maxAbs) maxAbs = a
         }
-        if (maxAbs == 0f) {
+        if (maxAbs == 0.0 || !maxAbs.isFinite()) {
             return QuantizedVector(scale = 1.0, bytes = ByteArray(vector.size))
         }
         val scale = maxAbs / 127.0
-        val inv = (127.0 / maxAbs).toFloat()
+        val inv = 127.0 / maxAbs
         val out = ByteArray(vector.size) { i ->
-            (vector[i] * inv).roundToInt().coerceIn(-127, 127).toByte()
+            val v = vector[i]
+            if (!v.isFinite()) {
+                0
+            } else {
+                val scaled = v.toDouble() * inv
+                if (!scaled.isFinite()) 0 else scaled.roundToInt().coerceIn(-127, 127).toByte()
+            }
         }
         return QuantizedVector(scale = scale, bytes = out)
     }
 
-    fun dequantize(q: QuantizedVector): FloatArray =
-        FloatArray(q.bytes.size) { i -> (q.bytes[i].toInt() * q.scale).toFloat() }
+    fun dequantize(q: QuantizedVector): FloatArray {
+        val safeScale = if (q.scale.isFinite()) q.scale else 0.0
+        return FloatArray(q.bytes.size) { i ->
+            val v = (q.bytes[i].toInt() * safeScale).toFloat()
+            if (v.isFinite()) v else 0f
+        }
+    }
 
     /** Exact cosine similarity between a float query vector and a quantized int8 vector (scale cancels out). */
     fun cosine(query: FloatArray, queryNorm: Float, targetBytes: ByteArray, targetIntNorm: Float): Float {
-        if (queryNorm == 0f || targetIntNorm == 0f || query.size != targetBytes.size) return 0f
-        var dot = 0f
-        for (i in query.indices) {
-            dot += query[i] * targetBytes[i].toInt()
+        if (!queryNorm.isFinite() || !targetIntNorm.isFinite() ||
+            queryNorm <= 0f || targetIntNorm <= 0f ||
+            query.size != targetBytes.size
+        ) {
+            return 0f
         }
-        return dot / (queryNorm * targetIntNorm)
+        var dot = 0.0
+        for (i in query.indices) {
+            val q = query[i]
+            if (!q.isFinite()) return 0f
+            dot += q.toDouble() * targetBytes[i].toDouble()
+        }
+        val denom = queryNorm.toDouble() * targetIntNorm.toDouble()
+        if (!denom.isFinite() || denom <= 0.0) return 0f
+        val result = (dot / denom).toFloat()
+        return if (result.isFinite()) result else 0f
     }
 
     fun normFloat(v: FloatArray): Float {
         var sum = 0.0
-        for (x in v) sum += x * x
-        return sqrt(sum).toFloat()
+        for (x in v) {
+            if (!x.isFinite()) return 0f
+            val d = x.toDouble()
+            sum += d * d
+        }
+        val norm = sqrt(sum).toFloat()
+        return if (norm.isFinite()) norm else 0f
     }
 
     fun normInt8(v: ByteArray): Float {

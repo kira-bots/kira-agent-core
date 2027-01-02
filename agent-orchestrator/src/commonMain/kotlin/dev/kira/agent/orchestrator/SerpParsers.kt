@@ -68,23 +68,39 @@ object SerpParsers {
         """<source[^>]*url=['"]([^'"]+)['"]""",
         setOf(RegexOption.IGNORE_CASE),
     )
+    private val RSS_ITEM_REGEX = Regex("<item>([\\s\\S]*?)</item>", setOf(RegexOption.IGNORE_CASE))
+    private val XML_ENTITY_REGEX = Regex(
+        "&(amp|lt|gt|quot|apos|nbsp|#([0-9]{1,7})|#x([0-9a-fA-F]{1,6}));",
+        RegexOption.IGNORE_CASE,
+    )
+    private val WIKI_LANG_REGEX = Regex("^[a-z]{2,10}(?:-[a-z0-9]{1,8})?$")
+
+    private fun isHttpUrl(url: String): Boolean =
+        url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true)
 
     fun parseDuckDuckGoLiteHtml(html: String, maxItems: Int): List<WebSearchResultItem> {
         val links = DDG_LITE_LINK_A.findAll(html).toList().ifEmpty { DDG_LITE_LINK_B.findAll(html).toList() }
         if (links.isEmpty()) return emptyList()
-        val snippets = DDG_LITE_SNIPPET.findAll(html).map { m ->
-            m.groupValues[1].replace(HTML_TAG_REGEX, " ").let(::decodeXmlEntities).replace(MULTI_SPACE_REGEX, " ").trim()
-        }.toList()
         val out = mutableListOf<WebSearchResultItem>()
         for ((idx, m) in links.withIndex()) {
             if (out.size >= maxItems) break
             val rawHref = decodeXmlEntities(m.groupValues[1]).trim()
             val url = unwrapDdgRedirect(rawHref)
-            if (!url.startsWith("http://") && !url.startsWith("https://")) continue
+            if (!isHttpUrl(url)) continue
             if (url.contains("duckduckgo.com/y.js")) continue
             val title = m.groupValues[2].replace(HTML_TAG_REGEX, "").let(::decodeXmlEntities).replace(MULTI_SPACE_REGEX, " ").trim()
             if (title.isEmpty()) continue
-            val snippet = snippets.getOrNull(idx).orEmpty().ifBlank { title }.take(340)
+            val segmentEnd = links.getOrNull(idx + 1)?.range?.first ?: html.length
+            val segmentStart = (m.range.last + 1).coerceAtMost(segmentEnd)
+            val segment = html.substring(segmentStart, segmentEnd)
+            val snippet = DDG_LITE_SNIPPET.find(segment)?.groupValues?.get(1)
+                ?.replace(HTML_TAG_REGEX, " ")
+                ?.let(::decodeXmlEntities)
+                ?.replace(MULTI_SPACE_REGEX, " ")
+                ?.trim()
+                .orEmpty()
+                .ifBlank { title }
+                .take(340)
             out += WebSearchResultItem(
                 title = title,
                 url = url,
@@ -98,18 +114,25 @@ object SerpParsers {
     fun parseDuckDuckGoHtml(html: String, maxItems: Int): List<WebSearchResultItem> {
         val links = DDG_HTML_LINK_A.findAll(html).toList().ifEmpty { DDG_HTML_LINK_B.findAll(html).toList() }
         if (links.isEmpty()) return emptyList()
-        val snippets = DDG_HTML_SNIPPET.findAll(html).map { m ->
-            m.groupValues[1].replace(HTML_TAG_REGEX, " ").let(::decodeXmlEntities).replace(MULTI_SPACE_REGEX, " ").trim()
-        }.toList()
         val out = mutableListOf<WebSearchResultItem>()
         for ((idx, m) in links.withIndex()) {
             if (out.size >= maxItems) break
             val rawHref = decodeXmlEntities(m.groupValues[1]).trim()
             val url = unwrapDdgRedirect(rawHref)
-            if (!url.startsWith("http://") && !url.startsWith("https://")) continue
+            if (!isHttpUrl(url)) continue
             val title = m.groupValues[2].replace(HTML_TAG_REGEX, "").let(::decodeXmlEntities).replace(MULTI_SPACE_REGEX, " ").trim()
             if (title.isEmpty()) continue
-            val snippet = snippets.getOrNull(idx).orEmpty().ifBlank { title }.take(340)
+            val segmentEnd = links.getOrNull(idx + 1)?.range?.first ?: html.length
+            val segmentStart = (m.range.last + 1).coerceAtMost(segmentEnd)
+            val segment = html.substring(segmentStart, segmentEnd)
+            val snippet = DDG_HTML_SNIPPET.find(segment)?.groupValues?.get(1)
+                ?.replace(HTML_TAG_REGEX, " ")
+                ?.let(::decodeXmlEntities)
+                ?.replace(MULTI_SPACE_REGEX, " ")
+                ?.trim()
+                .orEmpty()
+                .ifBlank { title }
+                .take(340)
             out += WebSearchResultItem(
                 title = title,
                 url = url,
@@ -130,20 +153,19 @@ object SerpParsers {
         val idx = href.indexOf(marker)
         if (idx < 0) return href
         val encoded = href.substring(idx + marker.length).substringBefore('&')
-        return percentDecodeUtf8(encoded).takeIf { it.startsWith("http://") || it.startsWith("https://") } ?: href
+        return percentDecodeUtf8(encoded).takeIf(::isHttpUrl) ?: href
     }
 
     fun parseBingWebRss(xml: String, maxItems: Int): List<WebSearchResultItem> {
         val out = mutableListOf<WebSearchResultItem>()
-        val itemRegex = Regex("<item>([\\s\\S]*?)</item>", setOf(RegexOption.IGNORE_CASE))
-        for (match in itemRegex.findAll(xml)) {
+        for (match in RSS_ITEM_REGEX.findAll(xml)) {
             if (out.size >= maxItems) break
             val block = match.groupValues[1]
             val title = extractXmlTag(block, "title").let(::decodeXmlEntities).trim()
             val link = extractXmlTag(block, "link").let(::decodeXmlEntities).trim()
             val desc = extractXmlTag(block, "description").replace(HTML_TAG_REGEX, "").let(::decodeXmlEntities).trim()
             val pubDate = extractXmlTag(block, "pubDate").trim().takeIf { it.isNotEmpty() }
-            if (title.isNotEmpty() && (link.startsWith("http://") || link.startsWith("https://"))) {
+            if (title.isNotEmpty() && isHttpUrl(link)) {
                 out += WebSearchResultItem(
                     title = title,
                     url = link,
@@ -196,18 +218,18 @@ object SerpParsers {
 
     fun parseGoogleNewsRss(xml: String, maxItems: Int): List<WebSearchResultItem> {
         val out = mutableListOf<WebSearchResultItem>()
-        val itemRegex = Regex("<item>([\\s\\S]*?)</item>", setOf(RegexOption.IGNORE_CASE))
-        for (match in itemRegex.findAll(xml)) {
+        for (match in RSS_ITEM_REGEX.findAll(xml)) {
             if (out.size >= maxItems) break
             val block = match.groupValues[1]
             val title = extractXmlTag(block, "title").let(::decodeXmlEntities).trim()
             val link = extractXmlTag(block, "link").let(::decodeXmlEntities).trim()
             val pubDate = extractXmlTag(block, "pubDate").trim().takeIf { it.isNotEmpty() }
             val source = extractXmlTag(block, "source").let(::decodeXmlEntities).trim().ifEmpty { "Google News" }
-            val sourceUrl = GOOGLE_NEWS_SOURCE_URL.find(block)?.groupValues?.get(1)?.let(::decodeXmlEntities)?.trim().orEmpty()
+            val sourceUrl = GOOGLE_NEWS_SOURCE_URL.find(block)?.groupValues?.get(1)?.let(::decodeXmlEntities)?.trim()
+                ?.takeIf(::isHttpUrl).orEmpty()
             val publisherDomain = sourceUrl.takeIf { it.isNotBlank() }?.let(::extractWebDomain)?.takeIf { it.isNotBlank() }
                 ?: extractWebDomain(link)
-            if (title.isNotEmpty() && link.isNotEmpty()) {
+            if (title.isNotEmpty() && isHttpUrl(link)) {
                 out += WebSearchResultItem(
                     title = title,
                     url = link,
@@ -222,6 +244,7 @@ object SerpParsers {
     }
 
     fun parseWikipedia(raw: String, lang: String): List<WebSearchResultItem> {
+        val safeLang = lang.trim().lowercase().takeIf { WIKI_LANG_REGEX.matches(it) } ?: return emptyList()
         val obj = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return emptyList()
         val hits = (obj["query"] as? JsonObject)?.get("search")?.jsonArray.orEmpty()
         return hits.mapNotNull { el ->
@@ -233,9 +256,9 @@ object SerpParsers {
             if (title.isEmpty() || pageId.isEmpty()) return@mapNotNull null
             WebSearchResultItem(
                 title = title,
-                url = "https://$lang.wikipedia.org/?curid=$pageId",
+                url = "https://$safeLang.wikipedia.org/?curid=$pageId",
                 snippet = snippet.take(300),
-                source = "Wikipedia ($lang)",
+                source = "Wikipedia ($safeLang)",
             )
         }
     }
@@ -251,15 +274,38 @@ object SerpParsers {
         return inner.removePrefix("<![CDATA[").removeSuffix("]]>")
     }
 
-    fun decodeXmlEntities(text: String): String = text
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&#x27;", "'")
-        .replace("&apos;", "'")
-        .replace("&nbsp;", " ")
+    fun decodeXmlEntities(text: String): String {
+        if ('&' !in text) return text
+        return XML_ENTITY_REGEX.replace(text) { m ->
+            val dec = m.groupValues[2]
+            val hex = m.groupValues[3]
+            when {
+                dec.isNotEmpty() -> codePointToString(dec.toIntOrNull()) ?: m.value
+                hex.isNotEmpty() -> codePointToString(hex.toIntOrNull(16)) ?: m.value
+                else -> when (m.groupValues[1].lowercase()) {
+                    "amp" -> "&"
+                    "lt" -> "<"
+                    "gt" -> ">"
+                    "quot" -> "\""
+                    "apos" -> "'"
+                    "nbsp" -> " "
+                    else -> m.value
+                }
+            }
+        }
+    }
+
+    private fun codePointToString(cp: Int?): String? {
+        if (cp == null || cp <= 0 || cp > 0x10FFFF || cp in 0xD800..0xDFFF) return null
+        return if (cp <= 0xFFFF) {
+            cp.toChar().toString()
+        } else {
+            val offset = cp - 0x10000
+            val high = (0xD800 + (offset shr 10)).toChar()
+            val low = (0xDC00 + (offset and 0x3FF)).toChar()
+            "$high$low"
+        }
+    }
 
     fun percentDecodeUtf8(input: String): String {
         val bytes = ArrayList<Byte>(input.length)
@@ -279,8 +325,14 @@ object SerpParsers {
                 bytes.add(' '.code.toByte())
                 i++
             } else {
-                ch.toString().encodeToByteArray().forEach { bytes.add(it) }
+                val runStart = i
                 i++
+                while (i < input.length && input[i] != '%' && input[i] != '+') {
+                    i++
+                }
+                for (b in input.substring(runStart, i).encodeToByteArray()) {
+                    bytes.add(b)
+                }
             }
         }
         return bytes.toByteArray().decodeToString()
